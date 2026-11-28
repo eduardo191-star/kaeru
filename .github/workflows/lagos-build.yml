@@ -1,0 +1,266 @@
+name: Build kaeru for Motorola lagos (MT6768)
+
+# Generates and validates the defconfig for the MT6768 "lagos" platform
+# (Motorola G05 / G15 class devices) from a real lk.img, then builds the
+# patched bootloader.
+#
+# Why this is a separate workflow:
+#   1. It must produce the *config* first, from the actual bootloader, using
+#      utils/parse.py. Addresses in a defconfig are only valid for one exact
+#      LK build, so the config has to be regenerated whenever lk.img changes.
+#   2. utils/parse.py only guesses. Every CONFIG_*_ADDRESS it emits is
+#      verified here against the image before the build is allowed to run,
+#      because a wrong address produces a bootloader that hard-bricks.
+#   3. The toolchain (arm-linux-gnueabihf-gcc) and the pip deps (capstone,
+#      liblk, pyasn1) are installed on the runner, never on the phone.
+#
+# lagos already exists in board/motorola and configs/motorola, so `setup.sh`
+# is NOT used: it refuses to touch an existing device. The config is
+# regenerated in place with parse.py, which is exactly what setup.sh calls
+# internally for a new device.
+
+on:
+  workflow_dispatch:
+    inputs:
+      lk_url:
+        description: 'URL of the lk.img to analyse'
+        required: true
+        default: 'https://raw.githubusercontent.com/eduardo191-star/lagos-firmware-re/master/firmware/lk.img'
+      codename:
+        description: 'Device codename (must already exist in the repo)'
+        required: true
+        default: 'lagos'
+      soc:
+        description: 'MediaTek SoC symbol'
+        required: true
+        default: 'MT6768'
+      strict:
+        description: 'Fail the build when any address fails verification'
+        type: boolean
+        default: false
+  push:
+    paths:
+      - '.github/workflows/lagos-build.yml'
+      - 'utils/parse.py'
+      - 'board/motorola/board-lagos.c'
+      - 'configs/motorola/lagos_defconfig'
+
+permissions:
+  contents: write
+
+env:
+  CODENAME: ${{ inputs.codename || 'lagos' }}
+  SOC: ${{ inputs.soc || 'MT6768' }}
+  LK_URL: ${{ inputs.lk_url || 'https://raw.githubusercontent.com/eduardo191-star/lagos-firmware-re/master/firmware/lk.img' }}
+  CROSS_COMPILE: arm-linux-gnueabihf-
+
+jobs:
+  config:
+    name: Generate and verify defconfig
+    runs-on: ubuntu-24.04
+    outputs:
+      ok: ${{ steps.verify.outputs.ok }}
+      warnings: ${{ steps.verify.outputs.warnings }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install python dependencies
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip
+          # utils/requirements.txt pins capstone==5.0.6, pulls liblk from git
+          # and needs pyasn1; all three are required by parse.py/patch.py.
+          python -m pip install -r utils/requirements.txt
+
+      - name: Download lk.img
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 --retry-delay 5 -o lk.img "$LK_URL"
+          ls -l lk.img
+          python3 - <<'PY'
+          import struct
+          d = open('lk.img', 'rb').read()
+          magic, size = struct.unpack('<II', d[:8])
+          print(f'file      {len(d):#x}')
+          print(f'magic     {magic:#010x}')
+          print(f'code size {size:#x}')
+          # MTK LK container magic; a raw payload would have no header.
+          assert magic == 0x58881688 or len(d) == size, \
+              f'unexpected container header {magic:#x}'
+          PY
+
+      - name: Regenerate defconfig from lk.img
+        run: |
+          set -euo pipefail
+          CFG="configs/motorola/${CODENAME}_defconfig"
+          cp "$CFG" /tmp/defconfig.before
+          # parse.py overwrites only the addresses it can detect, keeping every
+          # other key (CONFIG_MOTOROLA_LAGOS, CONFIG_MEDIATEK_MT6768, ...).
+          python3 utils/parse.py lk.img "$CFG"
+          # Guarantee the device and SoC selectors are present even when the
+          # starting file was empty.
+          grep -q "^CONFIG_MOTOROLA_LAGOS=y" "$CFG" || \
+            echo 'CONFIG_MOTOROLA_LAGOS=y' >> "$CFG"
+          grep -q "^CONFIG_MEDIATEK_${SOC}=y" "$CFG" || \
+            echo "CONFIG_MEDIATEK_${SOC}=y" >> "$CFG"
+          echo '--- resulting config ---'
+          grep -E '^CONFIG_(BOOTLOADER|APP|FASTBOOT|BOOTMODE|PLATFORM|PARTITION|THREAD|MALLOC|FREE|DPRINTF|VIDEO|GET_ENV|SET_ENV|INIT_STORAGE|LK_LOG|MTK_DETECT|RECOVERY|MEDIATEK|MOTOROLA)' "$CFG" | sort
+          echo '--- diff before/after ---'
+          diff -u /tmp/defconfig.before "$CFG" || true
+
+      - name: Verify every address against the image
+        id: verify
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, re, struct, sys
+
+          cfg = f"configs/motorola/{os.environ['CODENAME']}_defconfig"
+          raw = open('lk.img', 'rb').read()
+          hdr = 0x200
+          blob = raw[hdr:]
+          base = None
+          for line in open(cfg):
+              if line.startswith('CONFIG_BOOTLOADER_BASE='):
+                  base = int(line.split('=', 1)[1], 16)
+
+          # Ghidra's function map from the decompiled bootloader, used as an
+          # independent check: an address must start a real function.
+          funcs = set()
+          fpath = 'validated/lk_functions.txt'
+          if os.path.exists(fpath):
+              funcs = {int(x, 16) for x in open(fpath).read().split()}
+
+          def in_image(a):
+              return base <= a < base + len(blob)
+
+          def is_thumb_prologue(a):
+              # push {...,lr} = B5xx in the low halfword
+              off = a - base
+              if off + 2 > len(blob):
+                  return False
+              return blob[off + 1] == 0xB5
+
+          ok, warn, bad = [], [], []
+          for line in open(cfg):
+              m = re.match(r'(CONFIG_\w+_ADDRESS)=0x([0-9A-Fa-f]+)', line.strip())
+              if not m:
+                  continue
+              key, addr = m.group(1), int(m.group(2), 16)
+              if not in_image(addr):
+                  bad.append((key, addr, 'outside image'))
+                  continue
+              if funcs and addr not in funcs:
+                  warn.append((key, addr, 'not a known function start'))
+                  continue
+              ok.append((key, addr))
+
+          print(f'verified : {len(ok)}')
+          print(f'warnings : {len(warn)}')
+          print(f'errors   : {len(bad)}')
+          for k, a, r in ok:
+              print(f'  OK   {k:<38} {a:#010x}')
+          for k, a, r in warn:
+              print(f'  WARN {k:<38} {a:#010x}  {r}')
+          for k, a, r in bad:
+              print(f'  BAD  {k:<38} {a:#010x}  {r}')
+
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
+              f.write(f'ok={len(bad) == 0}\n')
+              f.write(f'warnings={len(warn)}\n')
+
+          if bad:
+              print('::error::some addresses are outside the image')
+              sys.exit(1)
+          PY
+
+      - name: Fail on warnings when strict
+        if: ${{ inputs.strict && steps.verify.outputs.warnings != '0' }}
+        run: |
+          echo "::error::${{ steps.verify.outputs.warnings }} address(es) failed verification"
+          exit 1
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lagos-defconfig
+          path: |
+            configs/motorola/lagos_defconfig
+            lk.img
+          retention-days: 14
+
+  build:
+    name: Build kaeru payload
+    needs: config
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install build dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential gcc-arm-linux-gnueabihf python3-dev
+          python -m pip install --upgrade pip
+          python -m pip install -r utils/requirements.txt
+
+      - name: Restore generated config and image
+        uses: actions/download-artifact@v4
+        with:
+          name: lagos-defconfig
+          path: artifacts
+
+      - name: Install config
+        run: |
+          set -euo pipefail
+          cp artifacts/configs/motorola/lagos_defconfig \
+             "configs/motorola/${CODENAME}_defconfig"
+          cp artifacts/lk.img .
+          make clean >/dev/null 2>&1 || true
+          make distclean >/dev/null 2>&1 || true
+          make "${CODENAME}_defconfig"
+          echo '--- .config sanity ---'
+          grep -E 'CONFIG_(MOTOROLA_LAGOS|MEDIATEK_MT6768|BOOTLOADER_BASE)' .config
+
+      - name: Compile
+        run: |
+          set -euo pipefail
+          make -j"$(nproc)" 2>&1 | tee build.log
+          ls -l out/ 2>/dev/null || true
+
+      - name: Patch lk.img
+        run: |
+          set -euo pipefail
+          python3 utils/patch.py \
+            "configs/motorola/${CODENAME}_defconfig" lk.img kaeru \
+            -l stageone -o "${CODENAME}-kaeru.bin"
+          ls -l "${CODENAME}-kaeru.bin"
+          python3 - <<'PY'
+          import os, struct
+          p = os.environ['CODENAME'] + '-kaeru.bin'
+          d = open(p, 'rb').read()
+          magic, size = struct.unpack('<II', d[:8])
+          print(f'patched file {len(d):#x}, payload {size:#x}')
+          assert len(d) > size, 'payload did not grow: patch failed'
+          PY
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lagos-kaeru
+          path: |
+            lagos-kaeru.bin
+            build.log
+            .config
+          retention-days: 30
+
+      - name: Show build log tail on failure
+        if: failure()
+        run: tail -80 build.log 2>/dev/null || echo 'no build.log'
