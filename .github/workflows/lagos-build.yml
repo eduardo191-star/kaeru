@@ -167,8 +167,19 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            build-essential gcc-arm-linux-gnueabihf python3-dev
+          # gcc-arm-linux-gnueabihf pulls libc6-dev-armhf-cross through
+          # Recommends, and that package provides bits/wordsize.h and
+          # bits/libc-header-start.h. With --no-install-recommends GCC falls
+          # back to the host's /usr/include and every translation unit fails,
+          # so the recommends are deliberately kept here.
+          sudo apt-get install -y \
+            build-essential gcc-arm-linux-gnueabihf libc6-dev-armhf-cross \
+            python3-dev
+          # Prove the cross headers are present before compiling, so the
+          # failure message points at the toolchain and not at the sources.
+          echo 'int main(void){return 0;}' > /tmp/probe.c
+          arm-linux-gnueabihf-gcc -c /tmp/probe.c -o /tmp/probe.o
+          echo "cross toolchain ok"
           python -m pip install --upgrade pip
           python -m pip install -r utils/requirements.txt
 
