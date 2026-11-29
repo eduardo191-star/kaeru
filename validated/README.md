@@ -335,9 +335,45 @@ The real cmdline state conversion is `FUN_4c45796c`, already patched at
 | `verifiedbootstate=green` | `0x4c45796e` -> `0x4c4579a6` | verified, applied (spoof-gated) |
 | AVB vbmeta key check | signature absent | **not applied**, see below |
 
-## 7. Build status
+## 7. How to verify a built artifact
 
-`kaeru` compiles and links for ARMv7 with clang (17,328 bytes). Verified with
+kaeru does **not** rewrite the patched instructions when it builds
+`lagos-kaeru.bin`. It injects a payload that runs at boot and applies the
+patches in RAM. Comparing `0x4C4299F0` in the artifact against the stock
+`lk.img` therefore shows "no change" and proves nothing.
+
+The correct check is that the injected code is present:
+
+```
+$ python3 - <<'PY'
+raw = open('lagos-kaeru.bin','rb').read()
+for s in (b'Neutralising set_write_protect',
+          b'Granting fastboot flash permission',
+          b'Keeping userdata on unlock',
+          b'Disabling unlocked-state warning',
+          b'Spoofing verifiedbootstate as green'):
+    print(raw.find(s) >= 0, s)
+PY
+```
+
+On run `46232032908` all five are found, at offsets around `0x1a44f8` to
+`0x1a47b1` — past the original payload, in the appended region.
+
+Container facts for that build:
+
+| field | value |
+|---|---|
+| magic | `0x58881688` |
+| `code_size` | `0x17b5a0` (was `0x17b270`, +`0x330`) |
+| file size | `0x1a50c0` (was `0x1a08f0`) |
+
+Memory verification at boot: the `printf` lines in `board_late_init` and
+`board_early_init` report each site it patched, so a UART capture shows
+which ones actually matched.
+
+### Local compile check
+
+`kaeru` compiles and links for ARMv7 with clang (19,208 bytes):
 
 ```
 clang --target=armv7a-none-eabi -march=armv7-a -mthumb
@@ -348,8 +384,25 @@ clang --target=armv7a-none-eabi -march=armv7-a -mthumb
 
 ## 8. Open items
 
-1. Re-derive the `load_and_verify_vbmeta` signature and the facmode getter
-   for this exact build (both currently miss or hit the wrong function).
-2. Confirm whether `FUN_4c42a870` is the "relock" routine the comment claims.
-3. Add a verifiedbootstate force for lagos if spoofing must survive a
-   locked `seccfg`.
+1. **Eligibility is still unconfirmed for this unit.** Everything above assumes
+   the preloader accepts an unsigned/modified `lk`. The refusal path logs
+   `[%s] img auth fail(0x%x)` and falls back to BootROM. Until this is
+   confirmed on XT2535-2 (`VVOBS35.78-202-5`), nothing should be flashed.
+
+2. **Recovery still forces `orange`.** `handle_recovery_boot()` in
+   `lib/recovery.c` rewrites `verifiedbootstate` to `orange` when booting
+   recovery with spoofing on, so adbd/fastbootd work there. That is
+   intentional, but it means the "locked" spoof does not apply in recovery.
+   The green spoof applies to normal boots.
+
+3. **The AVB key check is not patched directly.** `FUN_4c4740f0` is
+   `avb_validate_vbmeta_public_key`; the original signature for it does not
+   exist in this build and the old patch was removed as harmful. Coverage
+   comes from forcing `get_vfy_policy` to 0. If a boot still reports a key
+   rejection, that function is the next place to look.
+
+4. **`unlock_erase` bypass keeps existing data.** This is the requested
+   behaviour, but note a locked-to-unlocked transition with verity still
+   enforcing can leave the OS unable to boot because the verified userdata
+   was never reset. If that happens, a wipe is unavoidable.
+
