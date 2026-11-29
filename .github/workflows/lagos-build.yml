@@ -98,17 +98,9 @@ jobs:
           set -euo pipefail
           CFG="configs/motorola/${CODENAME}_defconfig"
           cp "$CFG" /tmp/defconfig.before
-          # parse.py overwrites only the addresses it can detect, keeping every
-          # other key (CONFIG_MOTOROLA_LAGOS, CONFIG_MEDIATEK_MT6768, ...).
-          python3 utils/parse.py lk.img "$CFG"
-          # Guarantee the device and SoC selectors are present even when the
-          # starting file was empty.
-          grep -q "^CONFIG_MOTOROLA_LAGOS=y" "$CFG" || \
-            echo 'CONFIG_MOTOROLA_LAGOS=y' >> "$CFG"
-          grep -q "^CONFIG_MEDIATEK_${SOC}=y" "$CFG" || \
-            echo "CONFIG_MEDIATEK_${SOC}=y" >> "$CFG"
-          echo '--- resulting config ---'
-          grep -E '^CONFIG_(BOOTLOADER|APP|FASTBOOT|BOOTMODE|PLATFORM|PARTITION|THREAD|MALLOC|FREE|DPRINTF|VIDEO|GET_ENV|SET_ENV|INIT_STORAGE|LK_LOG|MTK_DETECT|RECOVERY|MEDIATEK|MOTOROLA)' "$CFG" | sort
+          # utils/gen_defconfig.sh only runs utils/parse.py and appends the two
+          # selector symbols; no address is invented outside parse.py.
+          bash utils/gen_defconfig.sh lk.img "$CFG" motorola "$CODENAME" "$SOC"
           echo '--- diff before/after ---'
           diff -u /tmp/defconfig.before "$CFG" || true
 
@@ -116,73 +108,41 @@ jobs:
         id: verify
         run: |
           set -euo pipefail
-          python3 - <<'PY'
-          import os, re, struct, sys
+          CFG="configs/motorola/${CODENAME}_defconfig"
+          # Function starts come from the Ghidra decompilation of *this* image;
+          # .bss symbols (bootmode, recovery cmdlines) are checked separately.
+          EXTRA=""
+          if [ "${{ inputs.strict }}" = "true" ]; then EXTRA="--strict"; fi
+          # set -e would abort before we can publish the outputs.
+          set +e
+          python3 utils/verify_defconfig.py "$CFG" lk.img \
+            validated/lk_functions.txt $EXTRA | tee verify.log
+          rc=${PIPESTATUS[0]}
+          set -e
+          fails=$(sed -n 's/^failures *: *\([0-9]*\)$/\1/p' verify.log | tail -1)
+          echo "failures=${fails:-1}" >> "$GITHUB_OUTPUT"
+          exit $rc
 
-          cfg = f"configs/motorola/{os.environ['CODENAME']}_defconfig"
-          raw = open('lk.img', 'rb').read()
-          hdr = 0x200
-          blob = raw[hdr:]
-          base = None
-          for line in open(cfg):
-              if line.startswith('CONFIG_BOOTLOADER_BASE='):
-                  base = int(line.split('=', 1)[1], 16)
-
-          # Ghidra's function map from the decompiled bootloader, used as an
-          # independent check: an address must start a real function.
-          funcs = set()
-          fpath = 'validated/lk_functions.txt'
-          if os.path.exists(fpath):
-              funcs = {int(x, 16) for x in open(fpath).read().split()}
-
-          def in_image(a):
-              return base <= a < base + len(blob)
-
-          def is_thumb_prologue(a):
-              # push {...,lr} = B5xx in the low halfword
-              off = a - base
-              if off + 2 > len(blob):
-                  return False
-              return blob[off + 1] == 0xB5
-
-          ok, warn, bad = [], [], []
-          for line in open(cfg):
-              m = re.match(r'(CONFIG_\w+_ADDRESS)=0x([0-9A-Fa-f]+)', line.strip())
-              if not m:
-                  continue
-              key, addr = m.group(1), int(m.group(2), 16)
-              if not in_image(addr):
-                  bad.append((key, addr, 'outside image'))
-                  continue
-              if funcs and addr not in funcs:
-                  warn.append((key, addr, 'not a known function start'))
-                  continue
-              ok.append((key, addr))
-
-          print(f'verified : {len(ok)}')
-          print(f'warnings : {len(warn)}')
-          print(f'errors   : {len(bad)}')
-          for k, a, r in ok:
-              print(f'  OK   {k:<38} {a:#010x}')
-          for k, a, r in warn:
-              print(f'  WARN {k:<38} {a:#010x}  {r}')
-          for k, a, r in bad:
-              print(f'  BAD  {k:<38} {a:#010x}  {r}')
-
-          with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
-              f.write(f'ok={len(bad) == 0}\n')
-              f.write(f'warnings={len(warn)}\n')
-
-          if bad:
-              print('::error::some addresses are outside the image')
-              sys.exit(1)
-          PY
-
-      - name: Fail on warnings when strict
-        if: ${{ inputs.strict && steps.verify.outputs.warnings != '0' }}
+      - name: Fail when the config is incomplete and strict was requested
+        if: ${{ inputs.strict && steps.verify.outputs.failures != '0' }}
         run: |
-          echo "::error::${{ steps.verify.outputs.warnings }} address(es) failed verification"
+          echo "::error::${{ steps.verify.outputs.failures }} address(es) failed verification"
           exit 1
+
+      - name: Check board patch patterns against this bootloader
+        run: |
+          set -euo pipefail
+          # Hard-coded signatures in board/motorola/board-lagos.c are only
+          # valid for one exact LK build. Report which ones no longer resolve
+          # before the payload is built.
+          python3 utils/check_board_patterns.py \
+            board/motorola/board-lagos.c lk.img | tee patterns.log
+          if grep -q MISSING patterns.log; then
+            echo "::warning::some board patches will be skipped (pattern not found)"
+          fi
+          if grep -q AMBIG patterns.log; then
+            echo "::warning::some board patches may land on the wrong function"
+          fi
 
       - uses: actions/upload-artifact@v4
         with:
