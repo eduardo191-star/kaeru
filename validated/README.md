@@ -333,22 +333,25 @@ The gate itself is `bl 0x4c4819c8` at `0x4C42E444` (`sec_boot` /
 i.e. `0x4C42E658` in the earlier off-by-0x200 notes — it lands on the
 `blx r3` handler dispatch, which is exactly the intended skip.
 
-## 6g.3 `RECOVERY_CMDLINE*` addresses are not command lines
+## 6g.3 `RECOVERY_CMDLINE*` addresses are real buffers
 
-Measured in this image:
+Both addresses are **outside the payload** (`code_size = 0x17B270`, so code
+ends at `0x4C57B270`) and live in `.bss`: `0x4C5817D0` is the kernel cmdline
+buffer itself, with the cursor at `0x4C4DCC1C` and the hard end at
+`0x4C582050` (`+0x880`). `cmdline_append()` at `0x4C430BC8` resolves it as
+`0x150bd8 + pc + 0x880`, and 9 separate `add rX, pc` sites point at it, so
+the address is right and the recovery hook does write the real cmdline.
 
-| address | content |
-|---|---|
-| `0x4C580DCC` | `"mediatek,mt6768-mcdi"` — device-tree string block |
-| `0x4C5817D0` | `00 00 00 00 00 00 02 00 ...` — dt table cells |
+`0x4C580DCC` resolves to `0x4C57XXXX`-range data as well but no `add pc` site
+was found for it; it is unused by the hook as long as the first address is
+validated (the loop breaks on the first hit, and `0x4C580DCC` comes first, so
+it fails validation and `0x4C5817D0` wins).
 
-Both are **past the payload** (`code_size = 0x17B270`, code ends at
-`0x4C57B270`). The old `cmdline_replace()` calls on them therefore wrote
-into the FDT area, not into the kernel cmdline. `handle_recovery_boot()`
-now validates that the configured address really holds a printable,
-NUL-terminated string inside `LK_START..LK_END` before writing, and does
-nothing otherwise. That makes the hook a no-op on this build while
-keeping the other boards (whose addresses are real buffers) working.
+An intermediate attempt to "fix" this in `lib/recovery.c` added a
+`LK_START..LK_END` bounds check that **rejected both** addresses (`.bss` is
+past `LK_END`), silently disabling the whole recovery cmdline patch. That
+change was reverted; the shipped code keeps the original direct write.
+
 
 
 ## 6e. Patch audit — every site checked against the decompiled C

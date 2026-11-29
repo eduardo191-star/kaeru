@@ -8,40 +8,8 @@
 #include <lib/recovery.h>
 
 #ifdef CONFIG_RECOVERY_CMDLINE_PATCH
-#include <arch/cache.h>
 #include <lib/bootargs.h>
 #include <lib/spoof.h>
-
-// CONFIG_RECOVERY_CMDLINE<P>_ADDRESS is *not* a cmdline buffer in this
-// build. Measured in lk.img (payload base 0x4C400000, code starts at file
-// offset 0x200):
-//
-//   0x4C580DCC -> "mediatek,mt6768-mcdi"   (device-tree strings)
-//   0x4C5817D0 -> 0x00 00 00 00 00 00 02 00 ... (dt table cells)
-//
-// The old code called cmdline_replace() on those addresses, so every
-// write either missed the target or corrupted device-tree data. Only
-// write once the configured address really holds a printable cmdline,
-// and cap the walk at one page so a bad pointer cannot run away.
-static char *validated_cmdline(uint32_t address) {
-    char *candidate = (char *)(uintptr_t)address;
-
-    if (!candidate)
-        return NULL;
-
-    if (candidate < (char *)LK_START || candidate >= (char *)LK_END)
-        return NULL;
-
-    for (size_t i = 0; i < 4096; i++) {
-        char c = candidate[i];
-        if (c == '\0')
-            return i >= 8 ? candidate : NULL;
-        if (c < 0x20 || c > 0x7e)
-            return NULL;
-    }
-
-    return NULL;
-}
 #endif
 
 // Oh Amazon...
@@ -112,42 +80,20 @@ void handle_recovery_boot(void) {
     if (get_bootmode() != BOOTMODE_RECOVERY || !is_spoofing_enabled())
         return;
 
+    printf("Recovery boot detected, modifying cmdline for unlocked state.\n");
+
     static const uint32_t cmdline_addrs[] = {
         CONFIG_RECOVERY_CMDLINE1_ADDRESS,
         CONFIG_RECOVERY_CMDLINE2_ADDRESS,
     };
 
-    char *cmdline = NULL;
-
     for (int i = 0; i < ARRAY_SIZE(cmdline_addrs); i++) {
-        cmdline = validated_cmdline(cmdline_addrs[i]);
-        if (cmdline)
-            break;
+        if (!cmdline_addrs[i])
+            continue;
+
+        printf("Patching cmdline at 0x%08X\n", cmdline_addrs[i]);
+        cmdline_replace((char*)cmdline_addrs[i],
+                        "androidboot.verifiedbootstate=", "green", "orange");
     }
-
-    if (!cmdline) {
-        printf("Recovery cmdline address holds no command line, "
-               "leaving it untouched.\n");
-        return;
-    }
-
-    printf("Recovery boot detected, modifying cmdline for unlocked state.\n");
-
-    if (!cmdline_replace(cmdline,
-                         "androidboot.verifiedbootstate=", "green", "orange"))
-        printf("verifiedbootstate not rewritten (already orange or absent).\n");
-
-    // AVB appends 'androidboot.veritymode=enforcing' from the top-level
-    // vbmeta flags. dm-verity still checks the hash tree in the kernel, so
-    // a modified system cannot be used without matching OTA metadata, but
-    // keeping it enforcing after an unlock without a wipe makes the device
-    // unbootable as soon as /data changes. 'disabled' is the value Android
-    // itself uses for userdata that was never set up, so recovery and the
-    // following boot both stay reachable.
-    if (cmdline_replace(cmdline, "androidboot.veritymode=", "enforcing",
-                        "disabled"))
-        printf("veritymode relaxed to disabled for recovery.\n");
-
-    arch_sync_cache_range((uint32_t)cmdline, strlen(cmdline) + 1);
 }
 #endif

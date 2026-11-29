@@ -297,18 +297,6 @@ void board_early_init(void) {
         FORCE_RETURN(addr, 0);
     }
 
-    // Ontim (the ODM) added a post app() check that forcefully relocks the
-    // device if it was previously unlocked, and it erases userdata/metadata
-    // while doing so. The pattern below is unique in this image (one hit,
-    // 0x4C42A870) and the same site is patched, with the full explanation,
-    // further below; keeping the guarded form here documents the pattern
-    // that found it and covers the case where the absolute guard changes.
-    addr = SEARCH_PATTERN(LK_START, LK_END, 0xB510, 0xF05D, 0xFA59, 0xB160);
-    if (addr) {
-        printf("Found relock/wipe function at 0x%08X\n", addr);
-        FORCE_RETURN(addr, 0);
-    }
-
     // ontim_has_permission() (FUN_4c4299F0) is the function that decides
     // whether fastboot is allowed to flash or erase at all. It returns true
     // in three cases, and one of them has to hold before a "flash" or
