@@ -309,6 +309,69 @@ void board_early_init(void) {
         FORCE_RETURN(addr, 0);
     }
 
+    // ontim_has_permission() (FUN_4c4299F0) is the function that decides
+    // whether fastboot is allowed to flash or erase at all. It returns true
+    // in three cases, and one of them has to hold before a "flash" or
+    // "erase" command is accepted:
+    //
+    //   1. the device is not a secure phone ("Permission OK: not secure
+    //      phone."),
+    //   2. an unlock token is already present ("Permission OK: factory
+    //      token checked."),
+    //   3. the signature check passed ("Permission OK: signature checked.").
+    //
+    // Otherwise it returns false and the caller emits "No permission, failed
+    // to flash this image in secure phone." and aborts. Forcing it to return
+    // 1 pins the device in the "permission OK" path, which is what makes
+    // flash/erase usable. The function is 64 bytes and starts with
+    // `push {r4, lr}`, so FORCE_RETURN at the entry is safe.
+    //
+    // Callers verified in decompiled/lk.c: FUN_4c4296b4, FUN_4c429b80,
+    // FUN_4c429c1c, FUN_4c4408e8, FUN_4c4409bc.
+    if (*(volatile uint16_t *)0x4C4299F0 == 0xB510) {   /* push {r4, lr} */
+        printf("Granting fastboot flash permission at 0x4C4299F0\n");
+        FORCE_RETURN(0x4C4299F0, 1);
+    } else {
+        printf("ontim_has_permission not found, skipping\n");
+    }
+
+    // The yellow/orange "your device is unlocked" screen and its 5 second
+    // countdown are produced by FUN_4c457908. It loads the boot state, and
+    // when the state is 2 (orange) it paints the warning and then calls
+    // thunk_FUN_4c4642c4(5000) before continuing; states 1 and 3 go through
+    // FUN_4c457838, which also ends in a 5000 ms delay. Both paths return
+    // 0xffffffff.
+    //
+    // Forcing it to return 0 immediately removes the warning and the wait
+    // while keeping the return value valid for the only caller
+    // (FUN_4c47a268, which treats it as "go on booting"). Prologue is
+    // `push {r3, lr}`.
+    if (*(volatile uint16_t *)0x4C457908 == 0xB508) {   /* push {r3, lr} */
+        printf("Disabling unlocked-state warning and 5s delay\n");
+        FORCE_RETURN(0x4C457908, 0);
+    } else {
+        printf("boot warning function not found, skipping\n");
+    }
+
+    // Factory unlock normally wipes user data: FUN_4c4408E8 (the "unlock"
+    // handler) calls unlock_erase() (FUN_4c4406E8) which erases userdata,
+    // metadata, md_udc and cache, and only reports success when that wipe
+    // returns 0. If the wipe fails the whole unlock is aborted.
+    //
+    // Returning 0 from unlock_erase makes the caller take the success path
+    // (set_env "unlock_erase=pass", unlock state written, "Unlock
+    // Pass...return to fastboot in 3s") without touching any partition, so
+    // an unlock keeps existing data. This is the same idea as
+    // `fastboot flashing unlock` on devices that do not force a wipe.
+    //
+    // The entry is `ldr r0, [pc, #0xa0]`, so the first halfword is 0x4828.
+    if (*(volatile uint16_t *)0x4C4406E8 == 0x4828) {
+        printf("Keeping userdata on unlock (bypassing unlock_erase)\n");
+        FORCE_RETURN(0x4C4406E8, 0);
+    } else {
+        printf("unlock_erase not found, skipping\n");
+    }
+
     // This function determines whether the device is in a secure state.
     // When it returns true, fastboot operations such as flash, erase, and
     // lock/unlock are blocked with "[secure] not allow".
@@ -319,6 +382,25 @@ void board_early_init(void) {
     if (addr) {
         printf("Found secure_state_check at 0x%08X\n", addr);
         FORCE_RETURN(addr, 0);
+    }
+
+    // set_write_protect() (FUN_4c420E18) is what actually makes partitions
+    // read-only from the bootloader's point of view. It walks the partition
+    // table and issues a write-protect for seccfg, boot_a, system_b, tee_b,
+    // sec1, md1img_a, logo and modem_a through the storage driver, logging
+    // "Lock %s->%s" for each. Once those regions are protected, fastboot
+    // flash fails regardless of lock state or authentication policy, which
+    // is the last barrier left after the checks above are neutralised.
+    //
+    // It is reached from FUN_4c42D10C, itself called from app() and from the
+    // "fastboot continue" path, so returning early here keeps every
+    // partition writable for the whole boot. The prologue is
+    // `push {r4, r5, r6, lr}`, so FORCE_RETURN at the entry is safe.
+    if (*(volatile uint16_t *)0x4C420E18 == 0xB570) {   /* push {r4,r5,r6,lr} */
+        printf("Neutralising set_write_protect at 0x4C420E18\n");
+        FORCE_RETURN(0x4C420E18, 0);
+    } else {
+        printf("set_write_protect not found at 0x4C420E18, skipping\n");
     }
 
     // FUN_4c42E358 is the fastboot command gate that logs "not support on
@@ -431,7 +513,9 @@ void board_late_init(void) {
     // even though seccfg says the device is unlocked. The site is only
     // patched when the expected instruction is really there.
     if (is_spoofing_enabled()) {
-        if (*(volatile uint32_t *)0x4C45796E == 0x681B681B) {
+        // The word at 0x4C45796E holds `add r3, pc` (447b) followed by
+        // `ldr r3, [pc, #4c]` (4b11), i.e. 0x447B4B11 little-endian.
+        if (*(volatile uint32_t *)0x4C45796E == 0x447B4B11) {
             // b 0x4C4579A6 ; nop
             PATCH_MEM(0x4C45796E, 0xE01A, 0xBF00);
             printf("Spoofing verifiedbootstate as green\n");

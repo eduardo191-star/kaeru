@@ -200,13 +200,90 @@ because that address holds `cmp r4, #3` followed two bytes later by `beq`,
 and a 32-bit write would corrupt the branch. The existing NOP-based patch
 achieves the same goal without touching it.
 
-## 6d. Building blocks for flashing arbitrary partitions
+## 6f. Boot warning and unlock without data loss
 
-| mechanism | address | state |
-|---|---|---|
+### Yellow/orange warning and the 5 second wait — `FUN_4c457908`
+
+Disassembled as shipped:
+
+```
+0x4c457908  push {r3, lr}
+0x4c45790a  ldr  r3, [pc, #0x38]      ; boot state
+0x4c457912  cmp  r3, #2
+0x4c457914  beq  0x4c45792e            ; orange
+0x4c457916  cmp  r3, #3
+0x4c457918  beq  0x4c457922            ; red
+0x4c45791a  cmp  r3, #1
+0x4c45791c  beq  0x4c457922            ; yellow
+0x4c45791e  movs r0, #0                ; <-- green: return 0, no delay
+0x4c457920  pop  {r3, pc}
+...
+0x4c457932  b.w  0x4c4577e8            ; orange painter
+0x4c45781a  movw r0, #0x1388           ; 5000 ms
+0x4c45781e  bl   0x4c4642e0
+0x4c457826  movs r0, #0
+```
+
+Both the warning painter (`0x4c4577e8`, orange) and `FUN_4c457838` (yellow/red)
+end in `thunk_FUN_4c4642c4(5000)`.
+
+**Patch:** `FORCE_RETURN(0x4C457908, 0)`.
+
+This is not an invented exit path: green state already takes exactly those two
+instructions (`movs r0, #0; pop {r3, pc}`). The single caller `FUN_4c47a268`
+does `bl FUN_4c457908; cbz r0, ...`, so returning 0 makes it continue booting.
+Returning 0xff there would have produced `0x10007001` instead.
+
+### Unlocking without wiping userdata — `unlock_erase` / `FUN_4c4406E8`
+
+`FUN_4c4408E8` is the `flashing unlock` handler:
+
+```
+iVar1 = FUN_4c4299f0();          // permission
+if (iVar1 != 1) { fail("...not allowed..."); return; }
+iVar1 = FUN_4c4406E8();          // unlock_erase
+if (iVar1 == 0) {
+    ...                         // success: env + FUN_4c483b5c(0)
+    fastboot_okay("Unlock Pass...return to fastboot in 3s");
+}
+// otherwise: fastboot_fail("Unlock failed")
+```
+
+`FUN_4c4406E8` erases, in order, `userdata`, `metadata`, `md_udc` and `cache`
+through `FUN_4c460B98`, then writes `unlock_erase=pass`. Its own strings are
+`unlock_erase`, `userdata`, `metadata`, `md_udc`, `cache`.
+
+**Patch:** `FORCE_RETURN(0x4C4406E8, 0)`.
+
+The caller then proceeds with the success path, which is
+`FUN_4c483B5C(0)` — that is `seccfg_set_lock_state(3)` plus the
+`fastboot_publish` calls. The unlock is really written; only the four erases
+are skipped, so existing data survives.
+
+Entry bytes are `ldr r0, [pc, #0xa0]` = `0x4828`, not a `push`, so the guard
+checks that halfword.
+
+## 6g. Full verified patch table
+
+| mechanism | address | guard | effect |
+|---|---|---|---|
+| `ontim_has_permission` -> 1 | `0x4C4299F0` | `b510` | allows flash/erase, replaces "No permission..." |
+| `set_write_protect` -> 0 | `0x4C420E18` | `b570` | no region becomes read-only |
+| `get_vfy_policy` -> 0 | pattern | - | certificate verification off, 63 callers |
+| `secure_state_check` -> 0 | pattern | - | no "[secure] not allow" |
+| `unlock_erase` -> 0 | `0x4C4406E8` | `4828` | unlock keeps userdata |
+| boot warning -> 0 | `0x4C457908` | `b508` | no yellow/orange screen, no 5 s wait |
+| `verifiedbootstate=green` | `0x4C45796E` | `447b4b11` | kernel sees locked (spoof-gated) |
+| seccfg unlock | patterns 43/50 | - | writes lock state 3 |
+| fastboot gate NOPs | `0x4C42E358` + 0x15A/0x166 | pattern | failure messages removed |
+| `cmdline_pre_process` hook | `0x4C42C3C4` | pattern | recovery cmdline |
 | `get_vfy_policy` -> 0 | `0x4c417acc` | verified, 63 call sites, applied |
 | `secure_state_check` -> false | pattern `b508 f7ff fff9 b908` | verified, applied |
 | `seccfg_unlock` via `seccfg_get/set_lock_state` | patterns at lines 43/50 | verified, applied |
+| `ontim_has_permission` -> 1 | `0x4c4299f0` | verified, applied |
+| `set_write_protect` -> 0 | `0x4c420e18` | verified, applied |
+| `unlock_erase` -> 0 | `0x4c4406e8` | verified, applied |
+| boot warning -> 0 | `0x4c457908` | verified, applied |
 | `verifiedbootstate=green` | `0x4c45796e` -> `0x4c4579a6` | verified, applied (spoof-gated) |
 | AVB vbmeta key check | `avb_validate_vbmeta_public_key` `0x4c4740f0` | **not patched**, covered by `get_vfy_policy` |
 
