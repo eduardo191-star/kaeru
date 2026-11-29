@@ -265,27 +265,91 @@ checks that halfword.
 
 ## 6g. Full verified patch table
 
+All addresses below were re-checked against `lk.img` **accounting for the
+`0x200`-byte MTK header** (payload base `0x4C400000`, code starts at file
+offset `0x200`). Every guard in the table was read back from the image.
+
 | mechanism | address | guard | effect |
 |---|---|---|---|
 | `ontim_has_permission` -> 1 | `0x4C4299F0` | `b510` | allows flash/erase, replaces "No permission..." |
 | `set_write_protect` -> 0 | `0x4C420E18` | `b570` | no region becomes read-only |
 | `get_vfy_policy` -> 0 | pattern | - | certificate verification off, 63 callers |
 | `secure_state_check` -> 0 | pattern | - | no "[secure] not allow" |
-| `unlock_erase` -> 0 | `0x4C4406E8` | `4828` | unlock keeps userdata |
+| `unlock_erase` -> 0 | `0x4C4406E8` | `4828` | fastboot unlock keeps userdata |
+| efuse signature wipe -> 0 | `0x4C42A870` | `b510` | boot-time wipe of userdata/metadata |
 | boot warning -> 0 | `0x4C457908` | `b508` | no yellow/orange screen, no 5 s wait |
-| `verifiedbootstate=green` | `0x4C45796E` | `447b4b11` | kernel sees locked (spoof-gated) |
+| `verifiedbootstate=green` | `0x4C45796E` | `4b11447b` | kernel sees locked (spoof-gated) |
 | seccfg unlock | patterns 43/50 | - | writes lock state 3 |
-| fastboot gate NOPs | `0x4C42E358` + 0x15A/0x166 | pattern | failure messages removed |
+| fastboot gate | `0x4C42E358` + 0xF0/0x15A/0x166 | pattern | skips security checks for every command |
 | `cmdline_pre_process` hook | `0x4C42C3C4` | pattern | recovery cmdline |
-| `get_vfy_policy` -> 0 | `0x4c417acc` | verified, 63 call sites, applied |
-| `secure_state_check` -> false | pattern `b508 f7ff fff9 b908` | verified, applied |
-| `seccfg_unlock` via `seccfg_get/set_lock_state` | patterns at lines 43/50 | verified, applied |
-| `ontim_has_permission` -> 1 | `0x4c4299f0` | verified, applied |
-| `set_write_protect` -> 0 | `0x4c420e18` | verified, applied |
-| `unlock_erase` -> 0 | `0x4c4406e8` | verified, applied |
-| boot warning -> 0 | `0x4c457908` | verified, applied |
-| `verifiedbootstate=green` | `0x4c45796e` -> `0x4c4579a6` | verified, applied (spoof-gated) |
 | AVB vbmeta key check | `avb_validate_vbmeta_public_key` `0x4c4740f0` | **not patched**, covered by `get_vfy_policy` |
+
+## 6g.1 The second wipe path — `0x4C42A870`
+
+This was the missing piece for "unlock without wiping userdata". The wipe is
+not only in the fastboot unlock handler:
+
+```
+FUN_4c42D794   (boot chain)
+  bl  FUN_4c42A870
+        bl  FUN_4c487D28   ; efuse device check (_DAT_11ce0060 bits 1..2)
+        bl  FUN_4c42A3AC   ; signature present?
+        bl  FUN_4c485364   ; lock state == 3 (LKS_UNLOCK) ?
+        beq 0x4c42A8BA
+           ; -> FUN_4c43E328("userdata")
+           ; -> FUN_4c43E328("metadata")
+           ; -> FUN_4c483B5C(1)      (writes the locked state back)
+```
+
+`FUN_4c43E328` logs `ontim_partition_erase` and runs `mmc erase` on the
+named partition. Because `seccfg_unlock()` stores `LKS_UNLOCK` (3),
+`FUN_4c485364` returns true and this path erased `userdata` and `metadata`
+**on the first boot after an unlock**, then relocked the device. That, not
+the fastboot flow, is what made a data-preserving unlock impossible.
+
+Forcing `FUN_4c42A870` to return 0 at its entry stops the erase and the
+relock; the rest of the function is only logging.
+
+This function is also what the original "lock function" block found through
+`b510 f05d fa59 b160`: the pattern is unique in the image (one hit,
+`0x4C42A870`), but the earlier comment described it as a post-`app()`
+relock without noticing the erase it performs.
+
+## 6g.2 The fastboot gate really is open — verified
+
+`0x4C42E358` is `fastboot_command_loop`. The three patched words are:
+
+| offset | address | original | patched | meaning |
+|---|---|---|---|---|
+| `+0xF0` | `0x4C42E448` | `b318 68fb` (`cbz r0, ...`) | `E006` | `b 0x4C42E458`, jump into the handler call |
+| `+0x15A` | `0x4C42E4B2` | `f7ff ff49` (`bl 0x4c42e348`) | NOPs | drops "not support on security" |
+| `+0x166` | `0x4C42E4BE` | `f7ff ff43` (`bl 0x4c42e348`) | NOPs | drops "not allowed in locked state" |
+
+`0x4C42E348` is `fastboot_fail` (CONFIG_FASTBOOT_FAIL_ADDRESS), so both
+`bl` targets are the failure reporter, not a gate that runs the command.
+The gate itself is `bl 0x4c4819c8` at `0x4C42E444` (`sec_boot` /
+`img_auth` check, returns 0 when an image must not be accepted). The
+`E006` encoding resolves as: `imm11=6`, `offset=12`, target `0x4C42E458`,
+i.e. `0x4C42E658` in the earlier off-by-0x200 notes — it lands on the
+`blx r3` handler dispatch, which is exactly the intended skip.
+
+## 6g.3 `RECOVERY_CMDLINE*` addresses are not command lines
+
+Measured in this image:
+
+| address | content |
+|---|---|
+| `0x4C580DCC` | `"mediatek,mt6768-mcdi"` — device-tree string block |
+| `0x4C5817D0` | `00 00 00 00 00 00 02 00 ...` — dt table cells |
+
+Both are **past the payload** (`code_size = 0x17B270`, code ends at
+`0x4C57B270`). The old `cmdline_replace()` calls on them therefore wrote
+into the FDT area, not into the kernel cmdline. `handle_recovery_boot()`
+now validates that the configured address really holds a printable,
+NUL-terminated string inside `LK_START..LK_END` before writing, and does
+nothing otherwise. That makes the hook a no-op on this build while
+keeping the other boards (whose addresses are real buffers) working.
+
 
 ## 6e. Patch audit — every site checked against the decompiled C
 
@@ -405,4 +469,20 @@ clang --target=armv7a-none-eabi -march=armv7-a -mthumb
    behaviour, but note a locked-to-unlocked transition with verity still
    enforcing can leave the OS unable to boot because the verified userdata
    was never reset. If that happens, a wipe is unavoidable.
+
+5. **A cold analysis trap: the 0x200 header.** `lk.img` starts with an MTK
+   header (`0x58881688` + size), and the payload begins at file offset
+   `0x200`. Reading `lk.img[addr - 0x4C400000]` directly therefore reads
+   the wrong bytes for every address from `0x4C400200` onward. This is how
+   an earlier pass "found" `0xB318` at the boot warning and `0xD3D9` at
+   `ontim_has_permission` while the real prologues are `0xB508`/`0xB510`.
+   Always subtract `0x200` from the file offset:
+   `code = open('lk.img','rb').read()[0x200:]` then index `addr - 0x4C400000`.
+
+6. **`lk.INDEX.tsv` is not complete.** Several functions (e.g.
+   `FUN_4c42A870`, `FUN_4c43E528`) are absent from the index even though
+   they exist in the image and are reachable. Searching for callers only
+   through the index therefore returns false negatives; scan the raw `bl`
+   encoding instead.
+
 

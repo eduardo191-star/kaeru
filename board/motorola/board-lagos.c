@@ -297,15 +297,15 @@ void board_early_init(void) {
         FORCE_RETURN(addr, 0);
     }
 
-    // Ontim (the ODM) added a post app() check that forcefully
-    // relocks the device if it was previously unlocked, completely
-    // defeating the purpose of unlocking.
-    //
-    // They do not verify LK integrity, so we can simply patch the
-    // function to return immediately before it does anything.
+    // Ontim (the ODM) added a post app() check that forcefully relocks the
+    // device if it was previously unlocked, and it erases userdata/metadata
+    // while doing so. The pattern below is unique in this image (one hit,
+    // 0x4C42A870) and the same site is patched, with the full explanation,
+    // further below; keeping the guarded form here documents the pattern
+    // that found it and covers the case where the absolute guard changes.
     addr = SEARCH_PATTERN(LK_START, LK_END, 0xB510, 0xF05D, 0xFA59, 0xB160);
     if (addr) {
-        printf("Found lock function at 0x%08X\n", addr);
+        printf("Found relock/wipe function at 0x%08X\n", addr);
         FORCE_RETURN(addr, 0);
     }
 
@@ -353,23 +353,48 @@ void board_early_init(void) {
         printf("boot warning function not found, skipping\n");
     }
 
-    // Factory unlock normally wipes user data: FUN_4c4408E8 (the "unlock"
-    // handler) calls unlock_erase() (FUN_4c4406E8) which erases userdata,
-    // metadata, md_udc and cache, and only reports success when that wipe
-    // returns 0. If the wipe fails the whole unlock is aborted.
+    // Factory unlock normally wipes user data. FUN_4c4406E8 is the handler
+    // that creates the "unlock_erase" env flag and then erases the declared
+    // partitions; its caller only reports success when the wipe returns 0,
+    // aborting the whole unlock otherwise.
     //
-    // Returning 0 from unlock_erase makes the caller take the success path
-    // (set_env "unlock_erase=pass", unlock state written, "Unlock
-    // Pass...return to fastboot in 3s") without touching any partition, so
-    // an unlock keeps existing data. This is the same idea as
-    // `fastboot flashing unlock` on devices that do not force a wipe.
+    // Returning 0 makes the caller take the success path (unlock state
+    // written, "Unlock Pass...return to fastboot in 3s") without touching
+    // any partition, so an unlock keeps existing data. This is the same idea
+    // as `fastboot flashing unlock` on devices that do not force a wipe.
     //
-    // The entry is `ldr r0, [pc, #0xa0]`, so the first halfword is 0x4828.
+    // Entry is `ldr r0, [pc, #0xa0]` -> `add r0, pc` -> `bl set_env`, so the
+    // first halfword is 0x4828 and returning 0 skips the set_env pair
+    // (r0/r1 are already loaded, so no register is left in a bad state).
     if (*(volatile uint16_t *)0x4C4406E8 == 0x4828) {
         printf("Keeping userdata on unlock (bypassing unlock_erase)\n");
         FORCE_RETURN(0x4C4406E8, 0);
     } else {
         printf("unlock_erase not found, skipping\n");
+    }
+
+    // The *other* wipe path, and the one that runs on a normal boot.
+    // FUN_4c42A870 is called from the boot chain (caller 0x4C42D794), not
+    // from fastboot. On an efuse device with no valid signature it logs
+    // "Lock device when signature was not detected on the efuse device",
+    // then checks the lock state with FUN_4c485364, which returns true when
+    // the state is 3 (LKS_UNLOCK). In that case it erases "userdata" and
+    // "metadata" via FUN_4c43E328 (ontim_partition_erase), then calls
+    // FUN_4c483B5C(1) to write the locked state back.
+    //
+    // This is the piece that made "unlock without wiping" impossible:
+    // seccfg_unlock() stores LKS_UNLOCK, so this function relocked the
+    // device and erased the user's data on the very next boot. The forced
+    // return stops the erase and the relock at the entry; the remaining
+    // code in this function is only logging.
+    //
+    // Prologue is `push {r4, lr}` (0xB510); the pattern is unique in this
+    // image and resolves to exactly this address.
+    if (*(volatile uint16_t *)0x4C42A870 == 0xB510) {
+        printf("Disabling efuse signature relock/wipe at 0x4C42A870\n");
+        FORCE_RETURN(0x4C42A870, 0);
+    } else {
+        printf("efuse signature wipe path not found, skipping\n");
     }
 
     // This function determines whether the device is in a secure state.
@@ -403,14 +428,21 @@ void board_early_init(void) {
         printf("set_write_protect not found at 0x4C420E18, skipping\n");
     }
 
-    // FUN_4c42E358 is the fastboot command gate that logs "not support on
-    // security" and "not allowed in locked state". It is deliberately NOT
-    // patched here: the two strings are reached from 0x4C42E4B0 and
-    // 0x4C42E4BC, but it is not yet established which branch accepts and
-    // which rejects, and the surrounding `cmp r4, #3` is followed 2 bytes
-    // later by a `beq`, so a 32-bit write there would corrupt it. Patching
-    // the wrong side of this gate would lock the device instead of freeing
-    // it. See validated/README.md.
+    // FUN_4c42E358 is the fastboot command loop. It was already neutralised
+    // above through the `E92D 4880 B087 4D5A` pattern, which is unique in
+    // this image (one hit). The three patched words are:
+    //
+    //   +0xF0  `18 b3 fb 68` (cbz r0 / ldr r3,[r7,#0xc]) -> 0xE006
+    //   +0x15A `ff f7 49 ff` (bl 0x4C42E348)             -> NOPs
+    //   +0x166 `ff f7 43 ff` (bl 0x4C42E348)             -> NOPs
+    //
+    // 0x4C42E348 is CONFIG_FASTBOOT_FAIL_ADDRESS, so both `bl`s are the
+    // *reporters* for "not support on security" and "not allowed in locked
+    // state", not the gate itself. The gate is `bl 0x4c4819c8` at
+    // 0x4C42E444 (sec_boot / img_auth), and the E006 branch resolves to
+    // 0x4C42E458, the `blx r3` handler dispatch, so the check is skipped
+    // and the command still runs. Verified against the disassembly, see
+    // validated/README.md 6g.2.
 
     // When the bootloader is unlocked, LK automatically enables
     // factory mode on every boot. This causes an intrusive
