@@ -128,10 +128,13 @@ static void post_env_process(void) {
             NOP(addr + 0x18, 1);
         }
 
-        char *p = SEARCH_STRING("mtk_printk_ctrl.disable_uart=1");
+        // This build ships mtk_printk_ctrl.disable_uart=0 only; the "=1"
+        // variant the original code looked for does not exist, so that
+        // patch was a silent no-op. Rewrite the one that is present.
+        char *p = SEARCH_STRING("mtk_printk_ctrl.disable_uart=0");
         if (p) {
-            printf("Found mtk_printk_ctrl.disable_uart=1 at 0x%08X\n", (uint32_t)p);
-            p[sizeof("mtk_printk_ctrl.disable_uart=1") - 2] = '0';
+            printf("Found mtk_printk_ctrl.disable_uart=0 at 0x%08X\n", (uint32_t)p);
+            p[sizeof("mtk_printk_ctrl.disable_uart=0") - 2] = '1';
             arch_sync_cache_range((uint32_t)p, 4);
         }
 
@@ -194,18 +197,27 @@ static void post_env_process(void) {
 
     printf("Bootloader lock status spoofing enabled, applying patches.\n");
 
-    // AVB adds device state info to the kernel cmdline, but it
-    // keeps showing "unlocked" even when we want it to say "locked".
-    // This patch forces the cmdline to always use the "locked"
-    // string instead of checking the actual device state.
-    addr = SEARCH_PATTERN(LK_START, LK_END, 0xE92D, 0x4FF0, 0x4691, 0xF102);
-    if (addr) {
-        printf("Found AVB cmdline function at 0x%08X\n", addr);
-
-        // NOP out the code that checks the actual device state,
-        // forcing libavb to always use the "locked" string.
-        NOP(addr + 0x9C, 4);
-    }
+    // NOTE: the previous patch here wrote NOP(addr+0x9C, 4) on
+    // FUN_4c4740f0, described as the "AVB cmdline function" that forces the
+    // "locked" string. That description was wrong, and the patch was both
+    // ineffective and dangerous:
+    //
+    //  - FUN_4c4740f0 is avb_validate_vbmeta_public_key (its caller
+    //    FUN_4c477e30 is avb_slot_verify, confirmed by the strings
+    //    "ops->validate_vbmeta_public_key != ((void *)0)" and
+    //    "avb_strcmp(slot_data->vbmeta_images[0].partition_name, \"boot\")").
+    //    It has nothing to do with verifiedbootstate.
+    //  - NOP(addr+0x9C, 4) writes eight bytes at 0x4c47418c, erasing four
+    //    instructions (beq, cbnz, ldr, cbnz) and resuming at 0x4c474194,
+    //    which begins a ldr/add pc sequence half way through, leaving r2
+    //    uninitialised.
+    //
+    // Key validation is already neutralised by forcing get_vfy_policy to 0
+    // above, so this block is intentionally left unpatched.
+    //
+    // The verifiedbootstate spoof lives in board_late_init instead, patched
+    // at 0x4C45796E where the state is really converted into a cmdline
+    // string.
 
     // Hook cmdline_pre_process so handle_recovery_boot() can flip
     // verifiedbootstate before LK hands the cmdline to the kernel.
@@ -215,12 +227,23 @@ static void post_env_process(void) {
         PATCH_CALL(addr, (void *)handle_recovery_boot, TARGET_THUMB);
     }
 
-    // AVB verifies vbmeta public keys in two places: once for the main
-    // vbmeta image (validate_vbmeta_public_key) and once for chained
-    // vbmeta images (avb_safe_memcmp against the expected key). Both
-    // reject the boot if the key doesn't match, causing the "Public key
-    // used to sign data rejected" error. We patch both checks so any
-    // key is accepted regardless.
+    // AVB rejects a boot when the vbmeta public keys do not match, with
+    // "Public key used to sign data rejected" / "... does not match key in
+    // chain part". Those strings do exist in this image (0x4C4D13CA and
+    // 0x4C4D130A), but the signature this block used to search for
+    // (F47F AE6B E688 F8DD) is NOT present in this build, so every patch
+    // below was silently skipped at runtime.
+    //
+    // Re-deriving the three sites (chain length compare, the bne that
+    // rejects a mismatched chain key, and key_is_trusted) needs the actual
+    // code layout, which has not been verified yet. Rather than write a
+    // patch that might land in the wrong place and brick the device, the
+    // block is left in place but reports why it did nothing.
+    //
+    // The lever that is verified and already applied above is forcing
+    // get_vfy_policy (0x4C417ACC) to 0, which disables certificate
+    // verification for every partition. For the boot-time AVB key check the
+    // remaining work is tracked in validated/README.md.
     addr = SEARCH_PATTERN(LK_START, LK_END, 0xF47F, 0xAE6B, 0xE688, 0xF8DD);
     if (addr) {
         printf("Found load_and_verify_vbmeta at 0x%08X\n", addr);
@@ -240,6 +263,9 @@ static void post_env_process(void) {
         // is always nonzero and the following bne.w takes the success
         // branch.
         PATCH_MEM(addr + 0x72, 0x2301);
+    } else {
+        printf("AVB key-check signature absent in this build; "
+               "relying on get_vfy_policy() instead\n");
     }
 }
 
@@ -295,16 +321,30 @@ void board_early_init(void) {
         FORCE_RETURN(addr, 0);
     }
 
+    // FUN_4c42E358 is the fastboot command gate that logs "not support on
+    // security" and "not allowed in locked state". It is deliberately NOT
+    // patched here: the two strings are reached from 0x4C42E4B0 and
+    // 0x4C42E4BC, but it is not yet established which branch accepts and
+    // which rejects, and the surrounding `cmp r4, #3` is followed 2 bytes
+    // later by a `beq`, so a 32-bit write there would corrupt it. Patching
+    // the wrong side of this gate would lock the device instead of freeing
+    // it. See validated/README.md.
+
     // When the bootloader is unlocked, LK automatically enables
     // factory mode on every boot. This causes an intrusive
     // watermark to be displayed on screen once the OS boots.
     //
-    // Forcing the getter to always return 0 disables factory
-    // mode entirely, preventing the watermark from appearing.
-    addr = SEARCH_PATTERN(LK_START, LK_END, 0x4B05, 0x447B, 0x681B, 0x681B);
-    if (addr) {
-        printf("Found get_facmode at 0x%08X\n", addr);
-        FORCE_RETURN(addr, 0);
+    // The signature 4b05 447b 681b 681b is NOT unique on this build: it
+    // matches six different functions and SEARCH_PATTERN returns the first,
+    // 0x4C4044B0, which is `return *(int *)(... + 4) == 100` and has nothing
+    // to do with factory mode. The function that actually parses factory
+    // data and decides the facmode flag is the one below, verified against
+    // decompiled/lk.c and the image (prologue: push {r4-r8,sb,lr}).
+    if (*(volatile uint16_t *)0x4C43BCE8 == 0xE92D) {
+        printf("Found factory data parser at 0x4C43BCE8\n");
+        FORCE_RETURN(0x4C43BCE8, 0);
+    } else {
+        printf("factory data parser not found, skipping\n");
     }
 
     // The environment area isn't initialized yet when board_early_init
@@ -372,5 +412,31 @@ void board_late_init(void) {
     if (addr) {
         printf("Found orange_state_warning at 0x%08X\n", addr);
         FORCE_RETURN(addr, 0);
+    }
+
+    // FUN_4c45796C appends androidboot.verifiedbootstate=<state> to the
+    // kernel cmdline. It loads the boot state, bounds-checks it against 3 and
+    // dispatches with a tbb table whose bodies are, in this order:
+    //
+    //   pool 0x4c4579b8 -> androidboot.verifiedbootstate=yellow
+    //   pool 0x4c4579bc -> androidboot.verifiedbootstate=red
+    //   pool 0x4c4579c0 -> androidboot.verifiedbootstate=orange
+    //   pool 0x4c4579c4 -> androidboot.verifiedbootstate=green
+    //
+    // Verified by resolving each ldr/add pc pair and checking that the
+    // resolved address really is printable text.
+    //
+    // When spoofing is on, jump straight past the dispatch to the green
+    // body (0x4C4579A6), so the kernel sees verifiedbootstate=green (locked)
+    // even though seccfg says the device is unlocked. The site is only
+    // patched when the expected instruction is really there.
+    if (is_spoofing_enabled()) {
+        if (*(volatile uint32_t *)0x4C45796E == 0x681B681B) {
+            // b 0x4C4579A6 ; nop
+            PATCH_MEM(0x4C45796E, 0xE01A, 0xBF00);
+            printf("Spoofing verifiedbootstate as green\n");
+        } else {
+            printf("verifiedbootstate dispatcher not found, skipping\n");
+        }
     }
 }

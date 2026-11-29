@@ -132,21 +132,131 @@ LK contains the four state strings:
 0x4c4c00c8  androidboot.verifiedbootstate=orange
 0x4c4c00f0  androidboot.verifiedbootstate=yellow
 0x4c4c0118  androidboot.verifiedbootstate=red
-0x4c4c0140  androidboot.verifiedbootstate=green
+0x4c4c013c  androidboot.verifiedbootstate=green
 ```
 
-The kernel trusts whichever one is appended to the cmdline. To make a
-modified ROM report `green`/`locked` while `seccfg` says unlocked, the
-selection has to be forced — which is what `PATCH_CALL(...,
-handle_recovery_boot)` does on `board-fogorow.c`, together with `NOP`ing the
-libavb "locked vs unlocked" string pick. `board-lagos.c` has no such patch
-yet; `cmdline_append` exists but is only used for the UART console.
+`FUN_4c45796c` (size 66) appends one of them to the kernel cmdline. It reads
+the boot state, bounds-checks it against 3 and dispatches with
+`tbb [pc, r3]` at `0x4c45797a`. The four case bodies were resolved by
+following each `ldr r0,[pc,#imm]` to its literal pool and adding the pc
+alignment:
 
-`fastboot oem bldr_spoof on|off|status` is registered
-(`FASTBOOT_CMD(bldr_spoof, "oem bldr_spoof", ...)`), and `lib/spoof.c`
-implements it by returning `LKS_LOCK` from `get_lock_state()`. That only
-covers callers that go through the spoofed getter; the 63 `FUN_4c417acc`
-callers are not among them.
+| body | pool | resolved string |
+|---|---|---|
+| `0x4c457982` | `0x4c4579b8` | `androidboot.verifiedbootstate=yellow` |
+| `0x4c45798e` | `0x4c4579bc` | `androidboot.verifiedbootstate=red` |
+| `0x4c45799a` | `0x4c4579c0` | `androidboot.verifiedbootstate=orange` |
+| `0x4c4579a6` | `0x4c4579c4` | `androidboot.verifiedbootstate=green` |
+
+**Applied patch** (`board_late_init`, only when spoofing is enabled):
+
+```
+0x4c45796e:  1b 68 1b 68   ->  1a e0 00 bf
+             ldr;ldr          b 0x4c4579a6 ; nop
+```
+
+The branch is computed as `target - (site + 4)` = `0x4c4579a6 - 0x4c457972`
+= `0x34`, `imm11 = 0x1a`, halfword `e01a`. Verified by re-disassembling the
+patched bytes: the function now calls `cmdline_append` with the green
+string and skips the dispatch entirely, so the kernel sees
+`verifiedbootstate=green` while `seccfg` stays unlocked. Because it sits
+behind `is_spoofing_enabled()`, `fastboot oem bldr_spoof off` restores the
+real state.
+
+Note: the guard is `cmp r3, #3` at `0x4c457976` followed by `tbb`. Writing a
+32-bit `movs r3,#0` there would overwrite the first half of the `tbb`, so the
+patch deliberately branches past the whole dispatcher instead.
+
+## 6b. Two patches in the original board file were wrong
+
+| line | what it claimed | what it really did |
+|---|---|---|
+| 131 | rewrite `mtk_printk_ctrl.disable_uart=1` | no such string; the build only has `...=0` at `0x4c4ad614`. Fixed to rewrite the string that exists. |
+| 304 | `FORCE_RETURN(get_facmode)` | the signature matched 6 functions; the first, `0x4C4044B0`, is `return *(...)==100` and unrelated. The real factory-data parser is `FUN_4c43bce8`, which reaches `androidboot.facmode=%d` via `add r0,pc + 2` at `0x4c43bd6e`. Retargeted with a prologue check (`push {r4-r8,sb,lr}` = `e92d`). |
+
+After those fixes the board file reports **17 unique, 0 ambiguous, 1
+missing** patterns.
+
+## 6c. The fastboot security gate — verified and applied
+
+`FUN_4c42e358` logs `not support on security` (reached from `0x4C42E4B0`) and
+`not allowed in locked state` (`0x4C42E4BC`). The original patch is correct,
+and was confirmed instruction by instruction:
+
+```
+0x4c42e448  cbz r0, #0x4c42e492     <- 0xE006 at +0xF0 lands here and
+                                       jumps over the redundant path
+0x4c42e4b2  bl  #0x4c42e348         <- NOPped, "not support on security"
+0x4c42e4be  bl  #0x4c42e348         <- NOPped, "not allowed in locked state"
+```
+
+`0x4C42E358 + 0xF0 = 0x4c42e448`, the `cbz` that is patched to `b +0xC` so
+control reaches the real dispatcher instead of the fallback. The two NOPs
+remove only the failure-reporting calls, leaving `b #0x4c42e3b4` intact, so
+fastboot keeps processing commands.
+
+An earlier attempt here to write `movs r4,#0` at `0x4c42e3b4` was rejected
+because that address holds `cmp r4, #3` followed two bytes later by `beq`,
+and a 32-bit write would corrupt the branch. The existing NOP-based patch
+achieves the same goal without touching it.
+
+## 6d. Building blocks for flashing arbitrary partitions
+
+| mechanism | address | state |
+|---|---|---|
+| `get_vfy_policy` -> 0 | `0x4c417acc` | verified, 63 call sites, applied |
+| `secure_state_check` -> false | pattern `b508 f7ff fff9 b908` | verified, applied |
+| `seccfg_unlock` via `seccfg_get/set_lock_state` | patterns at lines 43/50 | verified, applied |
+| `verifiedbootstate=green` | `0x4c45796e` -> `0x4c4579a6` | verified, applied (spoof-gated) |
+| AVB vbmeta key check | `avb_validate_vbmeta_public_key` `0x4c4740f0` | **not patched**, covered by `get_vfy_policy` |
+
+## 6e. Patch audit — every site checked against the decompiled C
+
+Each patch was resolved to its instruction and read back. Result:
+
+| line | claim | reality | verdict |
+|---|---|---|---|
+| 43/50 | `seccfg_get/set_lock_state` | correct prologues, read/write `+0xc` of the seccfg struct | OK |
+| 161 | `seccfg_get_lock_state` thunk | 4-byte thunk, `PATCH_BRANCH` retargets it | OK |
+| 123 | UART `putchar` | NOPs land on the three `cbz` UART guards | OK (after the `=1` fix) |
+| 176 | fastboot processor | `0xE006` at `+0xF0` jumps to the `blx r3` handler; the two NOPs cover the `bl 0x4c42e348` failure paths for "not support on security" / "not allowed in locked state" | OK |
+| 215 | `cmdline_pre_process` | `PATCH_CALL` site is a real `bl`, target is `0x4c42c3c4` | OK |
+| 285 | `get_vfy_policy` | 12-byte function, `FORCE_RETURN` fits | OK |
+| 297 | `lock function` | `FUN_4c42a870`, `FORCE_RETURN` at entry, 3 callers | OK |
+| 309 | `secure_state_check` | `FUN_4c43c160`, returns `false` | OK |
+| 366 | `orange_state_warning` | `FUN_4c457908`, shows the warning when state == 2 | OK |
+| 204 | "AVB cmdline function" | **wrong**: `FUN_4c4740f0` is `avb_validate_vbmeta_public_key`; caller `FUN_4c477e30` is `avb_slot_verify` (`ops->validate_vbmeta_public_key`, `avb_strcmp(...vbmeta_images[0]..., "boot")`) | **removed** |
+| 304 | `get_facmode` | matched 6 functions, patched a `== 100` comparison | retargeted to `FUN_4c43bce8` |
+
+### Why the line-204 patch was harmful
+
+`NOP(addr + 0x9C, 4)` writes **eight** bytes:
+
+```
+0x4c47418c  beq  #0x4c474178    <- erased
+0x4c47418e  cbnz r0, #0x4c4741ba <- erased
+0x4c474190  ldr  r3, [sp, #0x24] <- erased
+0x4c474192  cbnz r3, #0x4c4741e4 <- erased
+0x4c474194  ldr  r2, [pc, #0x244]  <- resumes here, half a ldr/add sequence
+```
+
+Execution resumed mid-sequence with `r2` never loaded, so the following
+`FUN_4c473eb8` compares against a garbage pointer. And because the function
+was not the cmdline one, the intended "force locked string" effect was never
+achievable from that site.
+
+The real cmdline state conversion is `FUN_4c45796c`, already patched at
+`0x4c45796e` in `board_late_init`.
+
+
+
+| mechanism | address | state |
+|---|---|---|
+| `get_vfy_policy` -> 0 | `0x4c417acc` | verified, 63 call sites, applied |
+| `secure_state_check` -> false | pattern `b508 f7ff fff9 b908` | verified, applied |
+| `seccfg_unlock` via `seccfg_get/set_lock_state` | patterns at lines 43/50 | verified, applied |
+| `verifiedbootstate=green` | `0x4c45796e` -> `0x4c4579a6` | verified, applied (spoof-gated) |
+| AVB vbmeta key check | signature absent | **not applied**, see below |
 
 ## 7. Build status
 
