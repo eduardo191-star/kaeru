@@ -41,6 +41,8 @@ on:
   push:
     paths:
       - '.github/workflows/lagos-build.yml'
+      - 'utils/verify_patches.py'
+      - 'lib/recovery.c'
       - 'utils/parse.py'
       - 'board/motorola/board-lagos.c'
       - 'configs/motorola/lagos_defconfig'
@@ -142,6 +144,20 @@ jobs:
           fi
           if grep -q AMBIG patterns.log; then
             echo "::warning::some board patches may land on the wrong function"
+          fi
+
+      - name: Check every patch lands on a whole instruction
+        run: |
+          set -euo pipefail
+          # A FORCE_RETURN writes 4 bytes. If the target starts in the middle
+          # of a 32-bit Thumb instruction, or if the guard is wrong, the
+          # patched function no longer decodes and the device bricks. This
+          # simulates each write on the real image and disassembles the
+          # result; it fails the job on anything it cannot vouch for.
+          python3 utils/verify_patches.py lk.img | tee patches.log
+          if grep -qE 'MISALIGN|GUARDMISS|BROKEN|SKIP' patches.log; then
+            echo "::error::a patch does not land cleanly on this bootloader"
+            exit 1
           fi
 
       - uses: actions/upload-artifact@v4
